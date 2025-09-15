@@ -1,4 +1,9 @@
 import { 
+  users,
+  financialReports,
+  financialMetrics,
+  riskAssessments,
+  analysisSessions,
   type User, 
   type InsertUser, 
   type FinancialReport, 
@@ -11,6 +16,8 @@ import {
   type InsertAnalysisSession,
   type AnalysisResult
 } from "@shared/schema";
+import { db } from "./db";
+import { eq, desc, inArray } from "drizzle-orm";
 import { randomUUID } from "crypto";
 
 // modify the interface with any CRUD methods
@@ -27,6 +34,7 @@ export interface IStorage {
   getFinancialReport(id: string): Promise<FinancialReport | undefined>;
   updateFinancialReport(id: string, updates: Partial<InsertFinancialReport>): Promise<FinancialReport | undefined>;
   getAllFinancialReports(): Promise<FinancialReport[]>;
+  deleteFinancialReport(id: string): Promise<void>;
   
   // Financial Metric methods
   createFinancialMetric(metric: InsertFinancialMetric): Promise<FinancialMetric>;
@@ -111,6 +119,10 @@ export class MemStorage implements IStorage {
   async getAllFinancialReports(): Promise<FinancialReport[]> {
     return Array.from(this.financialReports.values())
       .sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
+  }
+
+  async deleteFinancialReport(id: string): Promise<void> {
+    this.financialReports.delete(id);
   }
 
   // Financial Metric methods
@@ -235,7 +247,161 @@ export class MemStorage implements IStorage {
   }
 }
 
-export const storage = new MemStorage();
+export class DatabaseStorage implements IStorage {
+  // User methods
+  async getUser(id: string): Promise<User | undefined> {
+    const [user] = await db.select().from(users).where(eq(users.id, id));
+    return user || undefined;
+  }
+
+  async getUserByUsername(username: string): Promise<User | undefined> {
+    const [user] = await db.select().from(users).where(eq(users.username, username));
+    return user || undefined;
+  }
+
+  async createUser(insertUser: InsertUser): Promise<User> {
+    const [user] = await db
+      .insert(users)
+      .values(insertUser)
+      .returning();
+    return user;
+  }
+  
+  // Financial Report methods
+  async createFinancialReport(insertReport: InsertFinancialReport): Promise<FinancialReport> {
+    const [report] = await db
+      .insert(financialReports)
+      .values(insertReport)
+      .returning();
+    return report;
+  }
+
+  async getFinancialReport(id: string): Promise<FinancialReport | undefined> {
+    const [report] = await db.select().from(financialReports).where(eq(financialReports.id, id));
+    return report || undefined;
+  }
+
+  async updateFinancialReport(id: string, updates: Partial<InsertFinancialReport>): Promise<FinancialReport | undefined> {
+    const [updated] = await db
+      .update(financialReports)
+      .set(updates)
+      .where(eq(financialReports.id, id))
+      .returning();
+    return updated || undefined;
+  }
+
+  async getAllFinancialReports(): Promise<FinancialReport[]> {
+    return await db
+      .select()
+      .from(financialReports)
+      .orderBy(desc(financialReports.uploadedAt));
+  }
+
+  async deleteFinancialReport(id: string): Promise<void> {
+    await db
+      .delete(financialReports)
+      .where(eq(financialReports.id, id));
+  }
+  
+  // Financial Metric methods
+  async createFinancialMetric(insertMetric: InsertFinancialMetric): Promise<FinancialMetric> {
+    const [metric] = await db
+      .insert(financialMetrics)
+      .values(insertMetric)
+      .returning();
+    return metric;
+  }
+
+  async getMetricsByReportId(reportId: string): Promise<FinancialMetric[]> {
+    return await db
+      .select()
+      .from(financialMetrics)
+      .where(eq(financialMetrics.reportId, reportId));
+  }
+
+  async deleteMetricsByReportId(reportId: string): Promise<void> {
+    await db
+      .delete(financialMetrics)
+      .where(eq(financialMetrics.reportId, reportId));
+  }
+  
+  // Risk Assessment methods
+  async createRiskAssessment(insertRisk: InsertRiskAssessment): Promise<RiskAssessment> {
+    const [risk] = await db
+      .insert(riskAssessments)
+      .values(insertRisk)
+      .returning();
+    return risk;
+  }
+
+  async getRisksByReportId(reportId: string): Promise<RiskAssessment[]> {
+    return await db
+      .select()
+      .from(riskAssessments)
+      .where(eq(riskAssessments.reportId, reportId));
+  }
+
+  async deleteRisksByReportId(reportId: string): Promise<void> {
+    await db
+      .delete(riskAssessments)
+      .where(eq(riskAssessments.reportId, reportId));
+  }
+  
+  // Analysis Session methods
+  async createAnalysisSession(insertSession: InsertAnalysisSession): Promise<AnalysisSession> {
+    const [session] = await db
+      .insert(analysisSessions)
+      .values(insertSession)
+      .returning();
+    return session;
+  }
+
+  async getAnalysisSession(id: string): Promise<AnalysisSession | undefined> {
+    const [session] = await db.select().from(analysisSessions).where(eq(analysisSessions.id, id));
+    return session || undefined;
+  }
+
+  async getLatestAnalysisSession(): Promise<AnalysisSession | undefined> {
+    const [session] = await db
+      .select()
+      .from(analysisSessions)
+      .orderBy(desc(analysisSessions.createdAt))
+      .limit(1);
+    return session || undefined;
+  }
+  
+  // Combined analysis methods
+  async getCompleteAnalysis(sessionId: string): Promise<AnalysisResult | undefined> {
+    const session = await this.getAnalysisSession(sessionId);
+    if (!session) return undefined;
+
+    const reportIds = session.reportIds || [];
+    
+    // Get all reports
+    const reports = reportIds.length > 0 
+      ? await db.select().from(financialReports).where(inArray(financialReports.id, reportIds))
+      : [];
+    
+    // Get all metrics for these reports
+    const metrics = reportIds.length > 0 
+      ? await db.select().from(financialMetrics).where(inArray(financialMetrics.reportId, reportIds))
+      : [];
+    
+    // Get all risks for these reports
+    const risks = reportIds.length > 0 
+      ? await db.select().from(riskAssessments).where(inArray(riskAssessments.reportId, reportIds))
+      : [];
+
+    return {
+      session,
+      reports,
+      metrics,
+      risks
+    };
+  }
+}
+
+export const storage = new DatabaseStorage();
 
 // Helper functions for financial calculations
 export const FinancialCalculations = {

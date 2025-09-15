@@ -125,6 +125,31 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Delete a financial report
+  app.delete('/api/reports/:id', async (req, res) => {
+    try {
+      const reportId = req.params.id;
+      
+      // Check if report exists
+      const report = await storage.getFinancialReport(reportId);
+      if (!report) {
+        return res.status(404).json({ error: 'Report not found' });
+      }
+
+      // Delete associated metrics and risks first
+      await storage.deleteMetricsByReportId(reportId);
+      await storage.deleteRisksByReportId(reportId);
+      
+      // Delete the report
+      await storage.deleteFinancialReport(reportId);
+      
+      res.json({ success: true, message: 'Report deleted successfully' });
+    } catch (error) {
+      console.error('Delete report error:', error);
+      res.status(500).json({ error: 'Failed to delete report' });
+    }
+  });
+
   // Analysis Sessions API
   
   // Get latest analysis session
@@ -240,12 +265,19 @@ async function processDocument(reportId: string, filePath: string): Promise<void
 
 // Calculate and store financial metrics
 async function calculateAndStoreMetrics(reportId: string, data: any): Promise<void> {
+  console.log('calculateAndStoreMetrics called with data:', JSON.stringify(data, null, 2));
   const metrics = [];
   
   // Validate and structure key financial data
   const revenueData = FinancialDataValidator.validateMetricData(data.revenue);
   const cashData = FinancialDataValidator.validateMetricData(data.cash);
   const expensesData = FinancialDataValidator.validateMetricData(data.expenses);
+  
+  console.log('Validated data structures:', {
+    revenueData,
+    cashData, 
+    expensesData
+  });
   
   // Normalize burn rate data shape - extractors use {monthly, currency} but we need {current, previous}
   let burnRateData = null;
@@ -305,18 +337,24 @@ async function calculateAndStoreMetrics(reportId: string, data: any): Promise<vo
     }
   } else if (cashData.current !== null) {
     // Store current cash position even if we can't calculate runway
-    metrics.push({
-      reportId,
-      metricType: 'current_cash',
-      value: cashData.current,
-      trend: 'neutral',
-      status: 'good',
-      description: `Current cash: $${cashData.current.toLocaleString()}`
-    });
+    try {
+      metrics.push({
+        reportId,
+        metricType: 'current_cash',
+        value: cashData.current,
+        trend: 'neutral',
+        status: 'good',
+        description: `Current cash: $${cashData.current.toLocaleString()}`
+      });
+      console.log('Successfully added current_cash metric');
+    } catch (error) {
+      console.error('Error adding current_cash metric:', error);
+      console.error('cashData:', cashData);
+    }
   }
 
   // Burn Rate Metric
-  if (burnRateData?.current !== null) {
+  if (burnRateData && burnRateData.current !== null) {
     const burnChange = FinancialDataValidator.safeCalculateChange(burnRateData.current, burnRateData.previous);
     
     metrics.push({
@@ -348,6 +386,7 @@ async function calculateAndStoreMetrics(reportId: string, data: any): Promise<vo
   }
 
   // Store all valid metrics
+  console.log(`About to store ${metrics.length} metrics`);
   for (const metric of metrics) {
     // Additional safety check - ensure no NaN values make it to storage
     if (metric.value !== null && (!isFinite(metric.value) || isNaN(metric.value))) {
@@ -355,8 +394,16 @@ async function calculateAndStoreMetrics(reportId: string, data: any): Promise<vo
       continue;
     }
     
-    await storage.createFinancialMetric(metric);
+    try {
+      console.log(`Storing metric: ${metric.metricType}`);
+      await storage.createFinancialMetric(metric);
+      console.log(`Successfully stored metric: ${metric.metricType}`);
+    } catch (error) {
+      console.error(`Error storing metric ${metric.metricType}:`, error);
+    }
   }
+  
+  console.log(`Generated ${metrics.length} financial metrics for report ${reportId}`);
   
   // Log data validation summary for debugging
   console.log(`Generated ${metrics.length} financial metrics for report ${reportId}`);
@@ -921,6 +968,9 @@ function extractFinancialDataFromSpreadsheet(jsonData: any[]): any {
 
 // Extract financial data from CSV records
 function extractFinancialDataFromCSV(records: any[]): any {
+  console.log('extractFinancialDataFromCSV called with', records.length, 'records');
+  console.log('First record structure:', JSON.stringify(records[0], null, 2));
+  
   const data: any = { currency: 'USD' };
   const currentYear = new Date().getFullYear();
   
@@ -953,22 +1003,54 @@ function extractFinancialDataFromCSV(records: any[]): any {
   for (const record of records) {
     const recordKeys = Object.keys(record);
     
-    // Try to match row labels (first column usually contains labels)
-    const firstKey = recordKeys[0];
-    const firstValue = String(record[firstKey] || '').toLowerCase().trim();
+    // Look for a column that might contain metric labels (common names: Metric, Item, Category, etc.)
+    let labelValue = '';
+    const labelKeys = ['metric', 'item', 'category', 'description', 'account', 'line item'];
     
-    if (!firstValue) continue;
+    // First try to find a dedicated label column
+    for (const labelKey of labelKeys) {
+      for (const key of recordKeys) {
+        if (key.toLowerCase().trim() === labelKey) {
+          labelValue = String(record[key] || '').toLowerCase().trim();
+          break;
+        }
+      }
+      if (labelValue) break;
+    }
+    
+    // If no dedicated label column found, try the first non-year column
+    if (!labelValue) {
+      for (const key of recordKeys) {
+        const keyLower = key.toLowerCase().trim();
+        // Skip year columns and empty values
+        if (!yearColumns[key] && record[key] && !keyLower.match(/^\d{4}$/)) {
+          labelValue = String(record[key] || '').toLowerCase().trim();
+          break;
+        }
+      }
+    }
+    
+    // If still no label found, try the first column
+    if (!labelValue && recordKeys.length > 0) {
+      labelValue = String(record[recordKeys[0]] || '').toLowerCase().trim();
+    }
+    
+    if (!labelValue) continue;
+    
+    console.log(`CSV processing record with label: "${labelValue}"`);
     
     // Check if this row matches any financial pattern
     for (const [category, labelPatterns] of Object.entries(patterns)) {
       const matchesPattern = labelPatterns.some(pattern => 
-        firstValue.includes(pattern) || 
-        firstValue === pattern ||
-        (pattern === 'cogs' && (firstValue === 'cogs' || firstValue.includes('cost of goods sold')))
+        labelValue.includes(pattern) || 
+        labelValue === pattern ||
+        (pattern === 'cogs' && (labelValue === 'cogs' || labelValue.includes('cost of goods sold')))
       );
       
       if (!matchesPattern) continue;
       if (data[category]) continue; // Use first match
+      
+      console.log(`CSV extraction: Matched ${category} for label "${labelValue}"`);
       
       // Extract current value (look for most recent year or first numeric column)
       let currentValue: number | null = null;
@@ -987,9 +1069,10 @@ function extractFinancialDataFromCSV(records: any[]): any {
           previousValue = parseNumber(record[sortedYearHeaders[1]]);
         }
       } else {
-        // Look for numeric values in any column (skip first column which is usually labels)
-        for (let i = 1; i < recordKeys.length; i++) {
-          const value = parseNumber(record[recordKeys[i]]);
+        // Look for numeric values in any column (skip label columns)
+        for (const key of recordKeys) {
+          if (key.toLowerCase().trim() === 'metric' || key.toLowerCase().trim() === 'item') continue;
+          const value = parseNumber(record[key]);
           if (value !== null) {
             currentValue = value;
             break;
@@ -1002,6 +1085,7 @@ function extractFinancialDataFromCSV(records: any[]): any {
         if (previousValue !== null) {
           data[category].previous = previousValue;
         }
+        console.log(`CSV extraction: Found ${category} - current: ${currentValue}, previous: ${previousValue}`);
       }
       break;
     }
